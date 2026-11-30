@@ -1693,6 +1693,23 @@ fn handle_file_upload_internal(
             .await;
         }
 
+        // Reject an existing target that is not a regular file (FIFO, socket,
+        // device, directory). Opening a FIFO for writing blocks until a reader
+        // appears, which would hang the upload task indefinitely. A missing
+        // target is fine: it will be created as a regular file on first write.
+        if let Ok(metadata) = fs::metadata(&full_path).await {
+            if !metadata.is_file() {
+                warn!("handle_file_upload_internal: Target path is not a regular file");
+                return fail_upload(
+                    &mut ws_sender,
+                    &uuid,
+                    "Target path for file upload is not a regular file",
+                    None,
+                )
+                .await;
+            }
+        }
+
         // Create parent directories if needed
         if let Some(parent) = full_path.parent() {
             if let Err(e) = fs::create_dir_all(parent).await {

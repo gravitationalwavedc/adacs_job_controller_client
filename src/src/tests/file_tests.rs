@@ -27,6 +27,7 @@ use mockall::predicate::*;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2664,6 +2665,96 @@ fn test_file_upload_invalid_path_outside_working_directory() {
             "Target path for file upload is outside the working directory"
         );
         assert_eq!(response_msg.source, test_uuid);
+    } // end inner()
+    inner();
+}
+
+#[test_fork::test]
+fn test_file_upload_rejects_fifo_target() {
+    #[tokio::main(flavor = "current_thread")]
+    async fn inner() {
+        setup_test("test_upload_fifo");
+
+        let fixture = TemporaryDirectoryFixture::new();
+        let working_dir = fixture.get_temp_path().to_str().unwrap().to_string();
+
+        let fifo_path = fixture.get_temp_path().join("target.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path and `0o600` is a
+        // valid mode; mkfifo only creates the node and cannot alias memory.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        // Hold a non-blocking read end open so a regression that reaches
+        // `File::create` cannot block the runtime shutdown forever; the test
+        // then fails on the timeout instead of hanging the suite.
+        let _fifo_reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path)
+            .unwrap();
+
+        let state = create_mock_state();
+        let mock_ws = with_db_support(MockWebsocketClient::new(), &state);
+        set_websocket_client(Arc::new(mock_ws));
+
+        let job_id = 1250i64;
+        let job = job::Model {
+            id: 1,
+            job_id: Some(job_id),
+            scheduler_id: None,
+            submitting: false,
+            submitting_count: 0,
+            bundle_hash: String::new(),
+            working_directory: working_dir.clone(),
+            running: false,
+            deleting: false,
+            deleted: false,
+        };
+        state.lock().unwrap().jobs.insert(1, job);
+
+        let server = WebsocketServerFixture::new().await;
+        set_test_config(server.port);
+
+        let test_uuid = "test-uuid-upload-fifo".to_string();
+        let target_path = "target.fifo";
+        let file_content = b"data";
+
+        let mut msg_raw = Message::new(UPLOAD_FILE, Priority::Highest, &test_uuid);
+        msg_raw.push_uint(job_id as u32);
+        msg_raw.push_string("some_hash");
+        msg_raw.push_string(target_path);
+        msg_raw.push_ulong(file_content.len() as u64);
+
+        let msg = Message::from_data(msg_raw.get_data().clone());
+
+        handle_file_upload(msg);
+
+        let mut server = server;
+        let ready = tokio::time::timeout(Duration::from_secs(1), server.msg_rx.recv())
+            .await
+            .expect("Timeout waiting for SERVER_READY")
+            .expect("No ready");
+        assert_eq!(ready.id, SERVER_READY);
+
+        let mut chunk_msg = Message::new(FILE_UPLOAD_CHUNK, Priority::Highest, &test_uuid);
+        chunk_msg.push_bytes(file_content);
+        server.msg_tx.send(chunk_msg.get_data().clone()).unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(2), server.msg_rx.recv())
+            .await
+            .expect("Timeout waiting for FILE_UPLOAD_ERROR")
+            .expect("No response");
+        assert_eq!(response.id, FILE_UPLOAD_ERROR);
+        let mut response_msg = response;
+        assert_eq!(
+            response_msg.pop_string(),
+            "Target path for file upload is not a regular file"
+        );
+
+        // The FIFO is not a partial file and must be left untouched.
+        assert!(fifo_path.exists());
+        fs::remove_file(&fifo_path).unwrap();
     } // end inner()
     inner();
 }
