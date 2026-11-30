@@ -61,8 +61,17 @@ echo ""
 echo "Checking glibc version requirement..."
 if command -v objdump &> /dev/null; then
     MAX_VERSION=$(objdump -T "$BINARY_PATH" 2>/dev/null | grep GLIBC_ | cut -d@ -f2 | sed 's/.*GLIBC_\([0-9.]*\).*/\1/' | sort -V | tail -1)
-    echo "Maximum glibc version required: GLIBC_$MAX_VERSION"
+    if [ -z "$MAX_VERSION" ]; then
+        echo "Warning: could not determine required glibc version; skipping compatibility check"
+    else
+        echo "Maximum glibc version required: GLIBC_$MAX_VERSION"
+        if [ "$(printf '%s\n' "2.17" "$MAX_VERSION" | sort -V | tail -1)" != "2.17" ]; then
+            echo "Error: binary requires GLIBC_$MAX_VERSION, but glibc 2.17 (RHEL 7) compatibility is required"
+            exit 1
+        fi
+        echo ""
+        echo "Binary is compatible with RHEL 7 / glibc 2.17+"
+    fi
+else
+    echo "Warning: objdump not found; cannot verify glibc 2.17 compatibility"
 fi
-
-echo ""
-echo "Binary is compatible with RHEL 7 / glibc 2.17+"
