@@ -44,8 +44,11 @@ config → main → daemon → python_interface → bundle_interface → bundle_
 ```
 WebSocket message → jobs::handle_job_submit()
   → BundleManager::singleton().run_bundle_*()    [PYTHON_MUTEX + ThreadScope]
-  → db::save_job() → DbBridge::send() → WebSocket DB response
+  → db::save_job() → send_db_request() → WebSocket DB response
   → websocket::queue_message() → server
+
+Python _bundledb callback
+  → bundle_db::send_and_wait() → DbBridge::send() → send_db_request()
 ```
 
 ## Data Flow
