@@ -543,6 +543,13 @@ fn archive_dir_with_limit(dir: &Path, archive_path: &Path, max_bytes: u64) -> Re
         return Err("Refusing to archive an empty directory path".to_string());
     }
 
+    if !dir.is_dir() {
+        return Err(format!(
+            "Refusing to archive a non-directory path: {}",
+            dir.display()
+        ));
+    }
+
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -1359,6 +1366,19 @@ mod tests {
         let archive_path = missing.join(ARCHIVE_FILE_NAME);
 
         assert!(archive_dir(&missing, &archive_path).is_err());
+    }
+
+    #[test]
+    fn archive_dir_returns_error_for_non_directory_source() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let src = temp_dir.path().join("regular-file");
+        std::fs::write(&src, b"not a directory").unwrap();
+        let archive_path = temp_dir.path().join(ARCHIVE_FILE_NAME);
+
+        let result = archive_dir(&src, &archive_path);
+
+        assert!(result.is_err());
+        assert!(!archive_path.exists());
     }
 
     #[test]
