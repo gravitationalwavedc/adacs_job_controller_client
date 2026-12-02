@@ -88,6 +88,32 @@ Output: `target/debug/adacs_job_client`
 cargo run
 ```
 
+### Configuration
+
+The daemon reads `config.json` from the directory containing the executable. For
+`cargo run` (from `src/`), that is `target/debug/config.json`. If the file is
+missing the daemon exits with `config.json not found`.
+
+Required keys:
+
+- `pythonLibrary` — path to the Python shared library
+- `websocketEndpoint` — WebSocket endpoint URL
+
+Optional keys:
+
+- `ltk` — long-term key/token
+- `logLevel` — one of `trace`, `debug`, `info`, `warn`, `error`, `off` (default `info`)
+- `cluster` — cluster name sent with job details
+
+Minimal example:
+
+```json
+{
+  "pythonLibrary": "/usr/lib/x86_64-linux-gnu/libpython3.12.so",
+  "websocketEndpoint": "ws://127.0.0.1:8001/ws/"
+}
+```
+
 ## Release Build (glibc 2.17 / RHEL 7 Compatible)
 
 Builds a binary compatible with RHEL 7 / CentOS 7 and newer. Only depends on core glibc libraries:
