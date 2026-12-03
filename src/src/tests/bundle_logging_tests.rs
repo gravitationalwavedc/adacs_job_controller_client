@@ -360,6 +360,41 @@ fn test_write_log_discards_partial_line_from_previous_bundle() {
     inner();
 }
 
+/// REGRESSION TEST: a partial line left by one invocation of a bundle must not
+/// be merged into the first complete line of the next invocation of the SAME
+/// bundle on the same (reused) thread.
+#[test]
+fn test_write_log_discards_partial_line_from_previous_invocation_of_same_bundle() {
+    setup();
+    let fixture = BundleFixture::new();
+    let bundle_hash = Uuid::new_v4().to_string();
+    fixture.write_raw_script(
+        &bundle_hash,
+        r"import sys
+
+def submit(details, job_data):
+    if job_data == 'partial':
+        sys.stdout.write('partial')
+    else:
+        sys.stdout.write('done\n')
+    return True
+",
+    );
+    BundleManager::initialize(fixture.get_bundle_path().to_string_lossy().into_owned());
+
+    assert!(BundleManager::singleton().run_bundle_bool(
+        "submit",
+        &bundle_hash,
+        &json!({}),
+        "partial",
+    ));
+    assert!(BundleManager::singleton().run_bundle_bool("submit", &bundle_hash, &json!({}), "done",));
+
+    let last_log = get_last_log_message().expect("No log message captured");
+    assert_eq!(last_log.0, format!("Bundle [{bundle_hash}]: done"));
+    assert!(last_log.1); // is_stdout
+}
+
 /// DIRECT UNIT TEST for the embedded-trailing-newline path in `write_log`
 /// (`bundle_logging.rs`). A single write whose message ends with '\n' (e.g.
 /// `sys.stdout.write("hello\n")`) must be treated as a complete line and

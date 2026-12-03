@@ -424,6 +424,9 @@ impl BundleInterface {
 
         // Set up the thread bundle hash map (RAII guard clears on drop)
         let bundle_guard = ThreadBundleGuard::new(self.inner.bundle_hash.clone());
+        // Each invocation is a fresh logical unit: discard any partial line left
+        // by a previous invocation of the same bundle on this thread.
+        crate::bundle_logging::clear_line_parts();
 
         // Call the bundle function
         debug!(

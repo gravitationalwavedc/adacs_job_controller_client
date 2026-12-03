@@ -30,6 +30,15 @@ pub fn get_last_log_message() -> Option<(String, bool)> {
     LAST_MESSAGE.with(|last| last.borrow().clone())
 }
 
+/// Clear the accumulated line parts and their owner for the current thread.
+///
+/// Called at the start of each bundle invocation so a partial line left by a
+/// previous invocation of the same bundle is not merged into the next one.
+pub(crate) fn clear_line_parts() {
+    LINE_PARTS.with(|parts| parts.borrow_mut().clear());
+    LINE_PARTS_OWNER.with(|owner| *owner.borrow_mut() = None);
+}
+
 /// The Python-callable `write(is_stdout, message)` function.
 /// Mirrors C++ `writeLog` exactly.
 // SAFETY: Called by Python C API with a valid `args` tuple (is_stdout, message).
