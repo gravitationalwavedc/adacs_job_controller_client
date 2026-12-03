@@ -53,7 +53,7 @@ rustfmt:
     - rustup component add rustfmt
   script:
     - cd src
-    - rustfmt --edition 2021 --check src/*.rs src/**/*.rs
+    - cargo fmt --all -- --check
 
 clippy:
   stage: lint
