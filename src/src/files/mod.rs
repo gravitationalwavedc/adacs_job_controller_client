@@ -1174,9 +1174,8 @@ async fn run_sending_phase(
         return wait_for_terminal_or_resume(ws_receiver, is_paused, resume_notify, state).await;
     }
 
-    // Take the pending chunk bytes out for the duration of this phase; if a
-    // peer input branch wins the select, we restore the original bytes so
-    // the chunk can be retried on the next Sending iteration.
+    // Take the pending chunk bytes out for the duration of this phase. The
+    // chunk is cleared only when the send resolves.
     // Invariant: a pending chunk is always present when the Sending phase
     // runs — it is set only by run_reading_phase immediately before
     // transitioning to Sending, and cleared only by this phase's send-success
@@ -1191,50 +1190,60 @@ async fn run_sending_phase(
     // is a no-op when no barrier is set.
     #[cfg(test)]
     arrive_barrier(&TEST_PRE_CHUNK_SEND_BARRIER).await;
-    let ws_msg = WsMessage::Binary(pending_bytes.clone());
+    let ws_msg = WsMessage::Binary(pending_bytes);
     let mut send_fut = Box::pin(ws_sender.send(ws_msg));
 
-    tokio::select! {
-        biased;
-        send_result = &mut send_fut => {
-            state.pending_chunk_bytes = None;
-            state.pending_chunk_len = 0;
-            match send_result {
-                Ok(()) => {
-                    trace!("handle_file_download: Chunk sent successfully");
-                    // Accounting happens ONLY after a successful send.
-                    state.transmitted_bytes += chunk_len as u64;
-                    let is_final = state.transmitted_bytes == state.expected_size;
-                    // Yield after non-final chunks so a Pause that is still in
-                    // transit can be delivered and processed by the next phase's
-                    // drain. Without this the supervisor can stream the whole
-                    // file back-to-back on a fast socket and finish before the
-                    // peer's Pause ever arrives, defeating the flow-control
-                    // protocol. The final chunk does not yield so barrier-based
-                    // race tests observe the send-complete boundary
-                    // deterministically.
-                    if !is_final {
-                        tokio::task::yield_now().await;
+    // `SinkExt::send` is feed (poll_ready + start_send) followed by
+    // poll_flush, and is not cancellation-safe: once `start_send` has queued
+    // the frame, dropping the future leaves it in the sink. Poll the same
+    // future across non-terminal peer input so the chunk is enqueued at most
+    // once. A terminal event drops the send future and wins; the connection is
+    // dead, so a partially queued chunk is irrelevant.
+    loop {
+        tokio::select! {
+            biased;
+            send_result = &mut send_fut => {
+                state.pending_chunk_bytes = None;
+                state.pending_chunk_len = 0;
+                match send_result {
+                    Ok(()) => {
+                        trace!("handle_file_download: Chunk sent successfully");
+                        // Accounting happens ONLY after a successful send.
+                        state.transmitted_bytes += chunk_len as u64;
+                        let is_final = state.transmitted_bytes == state.expected_size;
+                        // Yield after non-final chunks so a Pause that is still
+                        // in transit can be delivered and processed by the next
+                        // phase's drain. Without this the supervisor can stream
+                        // the whole file back-to-back on a fast socket and
+                        // finish before the peer's Pause ever arrives, defeating
+                        // the flow-control protocol. The final chunk does not
+                        // yield so barrier-based race tests observe the
+                        // send-complete boundary deterministically.
+                        if !is_final {
+                            tokio::task::yield_now().await;
+                        }
+                        // Test seam: arrive-and-wait on the final-send barrier
+                        // if this was the last chunk and a barrier is
+                        // installed. The seam is a no-op when no barrier is
+                        // set.
+                        #[cfg(test)]
+                        if is_final {
+                            arrive_barrier(&TEST_FINAL_SEND_BARRIER).await;
+                        }
+                        return LoopStep::SetState(ChunkState::Reading);
                     }
-                    // Test seam: arrive-and-wait on the final-send barrier if
-                    // this was the last chunk and a barrier is installed. The
-                    // seam is a no-op when no barrier is set.
-                    #[cfg(test)]
-                    if is_final {
-                        arrive_barrier(&TEST_FINAL_SEND_BARRIER).await;
+                    Err(e) => {
+                        warn!("handle_file_download: Failed to send chunk: {}", e);
+                        return LoopStep::Finish(state.primary("chunk send failed"));
                     }
-                    LoopStep::SetState(ChunkState::Reading)
-                }
-                Err(e) => {
-                    warn!("handle_file_download: Failed to send chunk: {}", e);
-                    LoopStep::Finish(state.primary("chunk send failed"))
                 }
             }
-        }
-        incoming = ws_receiver.next() => {
-            // Restore the chunk so the next Sending phase can retry.
-            state.pending_chunk_bytes = Some(pending_bytes);
-            handle_incoming_event(incoming, is_paused, resume_notify, state)
+            incoming = ws_receiver.next() => {
+                match handle_incoming_event(incoming, is_paused, resume_notify, state) {
+                    LoopStep::Continue => {}
+                    terminal => return terminal,
+                }
+            }
         }
     }
 }

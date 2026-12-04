@@ -5648,6 +5648,137 @@ fn test_task4_peer_close_during_chunk_send_wins() {
     inner();
 }
 
+/// A Pause/Resume that arrives while a chunk send is blocked must not drop the
+/// in-flight send and retry the same chunk. `SinkExt::send` is feed+flush and
+/// is not cancellation-safe: once `start_send` has queued the frame, dropping
+/// the future leaves it in the sink, so a retry would enqueue a duplicate. The
+/// fixture server must receive each chunk exactly once.
+#[test_fork::test]
+fn test_task4_pause_resume_during_blocked_chunk_send_no_duplicate() {
+    #[tokio::main(flavor = "current_thread")]
+    async fn inner() {
+        setup_test("task4_pause_resume_blocked_send");
+
+        let fixture = TemporaryDirectoryFixture::new();
+        let working_dir = fixture.get_temp_path().to_str().unwrap().to_string();
+        // Two 64 KB chunks with distinct payloads so a duplicated first chunk
+        // is detectable by content.
+        let mut content = vec![0xAAu8; 64 * 1024];
+        content.extend(vec![0xBBu8; 64 * 1024]);
+        fs::write(fixture.get_temp_path().join("blocked_pause.bin"), &content).unwrap();
+
+        let state = create_mock_state();
+        let mock_ws = with_db_support(MockWebsocketClient::new(), &state);
+        set_websocket_client(Arc::new(mock_ws));
+
+        let job_id = 8041i64;
+        state.lock().unwrap().jobs.insert(
+            1,
+            job::Model {
+                id: 1,
+                job_id: Some(job_id),
+                scheduler_id: None,
+                submitting: false,
+                submitting_count: 0,
+                bundle_hash: String::new(),
+                working_directory: working_dir.clone(),
+                running: false,
+                deleting: false,
+                deleted: false,
+            },
+        );
+
+        let barrier = crate::tests::fixtures::websocket_server_fixture::LifecycleBarrier::new();
+        set_pre_chunk_send_barrier_for_test(Some(barrier.clone()));
+        // Shrink the send buffer so the first 64 KB chunk send blocks after
+        // `start_send` has queued the frame, exercising the cancellation race.
+        set_file_ws_sndbuf_for_test(Some(4096));
+
+        let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+        set_transfer_outcome_observer_for_test(Some(outcome_tx));
+
+        let config = WebsocketServerConfig {
+            server_ready: ServerReadyBehaviour::Valid,
+            close_handshake: CloseHandshakeBehaviour::Acknowledge,
+            drop_after_n_incoming: None,
+        };
+        let mut server = WebsocketServerFixture::with_config(config).await;
+        let observer = server.lifecycle();
+        set_test_config(server.port);
+
+        let test_uuid = "test-uuid-task4-pause-blocked-send".to_string();
+        let mut msg_raw = Message::new(FILE_DOWNLOAD, Priority::Highest, SYSTEM_SOURCE);
+        msg_raw.push_uint(job_id as u32);
+        msg_raw.push_string(&test_uuid);
+        msg_raw.push_string("some_hash");
+        msg_raw.push_string("blocked_pause.bin");
+
+        handle_file_download(Message::from_data(msg_raw.get_data().clone()));
+
+        let _details = tokio::time::timeout(Duration::from_secs(2), server.msg_rx.recv())
+            .await
+            .expect("Timeout waiting for FILE_DOWNLOAD_DETAILS");
+
+        // Park the supervisor before the first chunk send, then queue a Pause
+        // and Resume so both are waiting when the blocked send's select runs.
+        tokio::time::timeout(Duration::from_secs(2), barrier.wait_until_reached())
+            .await
+            .expect("supervisor must reach the pre-chunk-send barrier");
+        let pause_msg = Message::new(PAUSE_FILE_CHUNK_STREAM, Priority::Highest, &test_uuid);
+        server.msg_tx.send(pause_msg.get_data().clone()).unwrap();
+        let resume_msg = Message::new(RESUME_FILE_CHUNK_STREAM, Priority::Highest, &test_uuid);
+        server.msg_tx.send(resume_msg.get_data().clone()).unwrap();
+        // Let the fixture forward both control frames to the client's receive
+        // buffer while the supervisor is parked at the barrier.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        barrier.release();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcome_rx.recv())
+            .await
+            .expect("supervisor must report an authoritative result")
+            .expect("outcome channel closed");
+        assert!(
+            matches!(outcome, TransferOutcome::CleanEof),
+            "pause/resume during a blocked send must still complete cleanly, got {outcome:?}"
+        );
+
+        assert!(
+            wait_for_released(&observer, 1, Duration::from_secs(5)).await,
+            "supervisor must release the connection after the transfer"
+        );
+
+        // All chunks precede the Close, so by the time the connection is
+        // released they are queued on msg_rx.
+        let mut chunk_payloads: Vec<Vec<u8>> = Vec::new();
+        while let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(200), server.msg_rx.recv()).await
+        {
+            if msg.id == FILE_CHUNK {
+                let mut m = msg;
+                chunk_payloads.push(m.pop_bytes());
+            }
+        }
+
+        let first_chunk_count = chunk_payloads
+            .iter()
+            .filter(|payload| payload.iter().all(|b| *b == 0xAA))
+            .count();
+        assert_eq!(
+            first_chunk_count, 1,
+            "the blocked first chunk must be sent exactly once, got {first_chunk_count} copies"
+        );
+        assert_eq!(
+            chunk_payloads.len(),
+            2,
+            "the two-chunk file must be delivered as exactly two chunks"
+        );
+
+        set_transfer_outcome_observer_for_test(None);
+        reset_download_test_seams();
+    } // end inner()
+    inner();
+}
+
 /// A file truncated or modified during transfer must select the size-mismatch
 /// primary error and report it over the wire. We write a 2-chunk file, park
 /// the supervisor before the first chunk send via the pre-chunk-send barrier,
