@@ -1820,6 +1820,7 @@ fn handle_file_upload_internal(
                     }
                     drop(file);
                     send_upload_complete(&mut ws_sender, &uuid).await;
+                    send_upload_close(&mut ws_sender).await;
                     debug!(
                         "handle_file_upload: uploaded {} bytes in {:?}",
                         received_size,
@@ -1860,6 +1861,7 @@ async fn fail_upload<S, E>(
         remove_partial_file(full_path).await;
     }
     send_file_error(ws_sender, uuid, error_msg, FILE_UPLOAD_ERROR).await;
+    send_upload_close(ws_sender).await;
 }
 
 fn build_file_ws_request(
@@ -2066,6 +2068,18 @@ where
             "handle_file_upload: Failed to send FILE_UPLOAD_COMPLETE: {}",
             e
         );
+    }
+}
+
+/// Send a normal WebSocket Close frame to end an upload connection cleanly.
+/// A send failure is only logged (the connection is about to be torn down).
+async fn send_upload_close<S, E>(ws_sender: &mut S)
+where
+    S: Sink<WsMessage, Error = E> + Unpin,
+    E: std::fmt::Display,
+{
+    if let Err(e) = ws_sender.send(WsMessage::Close(None)).await {
+        warn!("handle_file_upload: Failed to send Close frame: {e}");
     }
 }
 
@@ -3234,7 +3248,7 @@ mod tests {
                 !full_path.exists(),
                 "partial file should be removed on flush failure"
             );
-            assert_eq!(sink.sent.len(), 1);
+            assert_eq!(sink.sent.len(), 2);
             let WsMessage::Binary(data) = &sink.sent[0] else {
                 panic!("expected a binary message");
             };
@@ -3242,6 +3256,10 @@ mod tests {
             assert_eq!(resp.id, FILE_UPLOAD_ERROR);
             assert_eq!(resp.source, "uuid-123");
             assert_eq!(resp.pop_string(), "Failed to finalize uploaded file");
+            assert!(
+                matches!(&sink.sent[1], WsMessage::Close(None)),
+                "error message must be followed by a Close frame"
+            );
         });
     }
 
@@ -3266,7 +3284,7 @@ mod tests {
                 !full_path.exists(),
                 "partial file should be removed on sync failure"
             );
-            assert_eq!(sink.sent.len(), 1);
+            assert_eq!(sink.sent.len(), 2);
             let WsMessage::Binary(data) = &sink.sent[0] else {
                 panic!("expected a binary message");
             };
@@ -3274,6 +3292,10 @@ mod tests {
             assert_eq!(resp.id, FILE_UPLOAD_ERROR);
             assert_eq!(resp.source, "uuid-123");
             assert_eq!(resp.pop_string(), "Failed to finalize uploaded file");
+            assert!(
+                matches!(&sink.sent[1], WsMessage::Close(None)),
+                "error message must be followed by a Close frame"
+            );
         });
     }
 
@@ -3338,6 +3360,37 @@ mod tests {
         });
         assert!(
             logs.contains("Failed to send FILE_UPLOAD_COMPLETE"),
+            "expected a warning for the failed send, got: {logs}"
+        );
+    }
+
+    #[test]
+    fn test_send_upload_close_sends_close_frame() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut sink = TestSink::new();
+            send_upload_close(&mut sink).await;
+
+            assert_eq!(sink.sent.len(), 1);
+            assert!(
+                matches!(&sink.sent[0], WsMessage::Close(None)),
+                "expected a Close frame"
+            );
+        });
+    }
+
+    #[test]
+    fn test_send_upload_close_logs_warning_when_send_fails() {
+        let logs = capture_logs(|| {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let mut sink = TestSink::new();
+                sink.fail_next = true;
+                send_upload_close(&mut sink).await;
+            });
+        });
+        assert!(
+            logs.contains("Failed to send Close frame"),
             "expected a warning for the failed send, got: {logs}"
         );
     }

@@ -2367,6 +2367,140 @@ fn test_file_upload_job_based_success() {
 }
 
 #[test_fork::test]
+fn test_file_upload_success_sends_close_frame() {
+    #[tokio::main(flavor = "current_thread")]
+    async fn inner() {
+        setup_test("test_upload_close_success");
+
+        let fixture = TemporaryDirectoryFixture::new();
+        let working_dir = fixture.get_temp_path().to_str().unwrap().to_string();
+
+        let state = create_mock_state();
+        let mock_ws = with_db_support(MockWebsocketClient::new(), &state);
+        set_websocket_client(Arc::new(mock_ws));
+
+        let job_id = 1244i64;
+        let job = job::Model {
+            id: 1,
+            job_id: Some(job_id),
+            scheduler_id: None,
+            submitting: false,
+            submitting_count: 0,
+            bundle_hash: String::new(),
+            working_directory: working_dir.clone(),
+            running: false,
+            deleting: false,
+            deleted: false,
+        };
+        state.lock().unwrap().jobs.insert(1, job);
+
+        let server = WebsocketServerFixture::new().await;
+        let observer = server.lifecycle();
+        set_test_config(server.port);
+
+        let test_uuid = "test-uuid-upload-close-success".to_string();
+        let file_content = b"uploaded content";
+        let target_path = "uploaded.txt";
+
+        let mut msg_raw = Message::new(UPLOAD_FILE, Priority::Highest, &test_uuid);
+        msg_raw.push_uint(job_id as u32);
+        msg_raw.push_string("some_hash");
+        msg_raw.push_string(target_path);
+        msg_raw.push_ulong(file_content.len() as u64);
+
+        handle_file_upload(Message::from_data(msg_raw.get_data().clone()));
+
+        let mut server = server;
+        let ready = tokio::time::timeout(Duration::from_secs(1), server.msg_rx.recv())
+            .await
+            .expect("Timeout waiting for ready")
+            .expect("No ready");
+        assert_eq!(ready.id, SERVER_READY);
+
+        let mut chunk_msg = Message::new(FILE_UPLOAD_CHUNK, Priority::Highest, &test_uuid);
+        chunk_msg.push_bytes(file_content);
+        server.msg_tx.send(chunk_msg.get_data().clone()).unwrap();
+
+        let complete_msg = Message::new(FILE_UPLOAD_COMPLETE, Priority::Highest, &test_uuid);
+        server.msg_tx.send(complete_msg.get_data().clone()).unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(1), server.msg_rx.recv())
+            .await
+            .expect("Timeout waiting for response")
+            .expect("No response");
+        assert_eq!(response.id, FILE_UPLOAD_COMPLETE);
+
+        assert!(
+            wait_for_released(&observer, 1, Duration::from_secs(2)).await,
+            "upload task should release the connection after success"
+        );
+        assert!(
+            observer.client_close_received(),
+            "successful upload must send a Close frame"
+        );
+        assert_eq!(
+            observer.termination(),
+            ConnectionTermination::ClientClose,
+            "successful upload must record a ClientClose termination"
+        );
+    } // end inner()
+    inner();
+}
+
+#[test_fork::test]
+fn test_file_upload_error_sends_close_frame() {
+    #[tokio::main(flavor = "current_thread")]
+    async fn inner() {
+        setup_test("test_upload_close_error");
+
+        let state = create_mock_state();
+        let mock_ws = with_db_support(MockWebsocketClient::new(), &state);
+        set_websocket_client(Arc::new(mock_ws));
+
+        let server = WebsocketServerFixture::new().await;
+        let observer = server.lifecycle();
+        set_test_config(server.port);
+
+        let test_uuid = "test-uuid-upload-close-error".to_string();
+        let mut msg_raw = Message::new(UPLOAD_FILE, Priority::Highest, &test_uuid);
+        msg_raw.push_uint(99999);
+        msg_raw.push_string("some_hash");
+        msg_raw.push_string("test.txt");
+        msg_raw.push_ulong(100);
+
+        handle_file_upload(Message::from_data(msg_raw.get_data().clone()));
+
+        let mut server = server;
+        let ready = tokio::time::timeout(Duration::from_secs(1), server.msg_rx.recv())
+            .await
+            .expect("Timeout waiting for SERVER_READY")
+            .expect("No ready");
+        assert_eq!(ready.id, SERVER_READY);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), server.msg_rx.recv())
+            .await
+            .expect("Timeout waiting for error response")
+            .expect("No response");
+        assert_eq!(response.id, FILE_UPLOAD_ERROR);
+
+        assert!(
+            wait_for_released(&observer, 1, Duration::from_secs(2)).await,
+            "upload task should release the connection after an error"
+        );
+        assert!(
+            observer.client_close_received(),
+            "failed upload must send a Close frame"
+        );
+        assert_eq!(
+            observer.termination(),
+            ConnectionTermination::ClientClose,
+            "failed upload must record a ClientClose termination"
+        );
+    } // end inner()
+    inner();
+}
+
+#[test_fork::test]
 fn test_file_upload_ignores_stray_text_frame() {
     #[tokio::main(flavor = "current_thread")]
     async fn inner() {
