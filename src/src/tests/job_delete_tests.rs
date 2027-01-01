@@ -674,9 +674,9 @@ fn test_delete_job_job_deleted() {
 
         set_websocket_client(Arc::new(mock_ws));
 
-        // Try to delete a job that is already deleted (use non-existent job ID)
+        // Try to delete a job that is already deleted
         let mut msg_raw = Message::new(DELETE_JOB, Priority::Medium, SYSTEM_SOURCE);
-        msg_raw.push_uint(99999); // Non-existent job
+        msg_raw.push_uint(1234);
         let msg = Message::from_data(msg_raw.get_data().clone());
 
         handle_job_delete(msg);
@@ -689,10 +689,14 @@ fn test_delete_job_job_deleted() {
 
         let mut result_msg = Message::from_data(msg_data);
         assert_eq!(result_msg.id, UPDATE_JOB);
-        assert_eq!(result_msg.pop_uint(), 99999);
+        assert_eq!(result_msg.pop_uint(), 1234);
         assert_eq!(result_msg.pop_string(), "_job_completion_");
         assert_eq!(result_msg.pop_uint(), DELETED);
         assert_eq!(result_msg.pop_string(), "Job has been deleted");
+
+        let job_refreshed = state.lock().unwrap().jobs.get(&1).cloned().unwrap();
+        assert!(job_refreshed.deleted);
+        assert!(!job_refreshed.deleting);
     }
     inner();
 }
