@@ -2981,68 +2981,33 @@ fn test_check_status_job_running_force_notification_same_status() {
     #[tokio::main(flavor = "current_thread")]
     async fn inner() {
         let db_name = Uuid::new_v4().to_string();
-        let (fixture, bundle_hash, job, _working_dir, state) = setup_check_status_test(&db_name);
+        let (fixture, bundle_hash, job, _working_dir, _state) = setup_check_status_test(&db_name);
 
         // Write status script with RUNNING status
         fixture.write_job_status(&bundle_hash, r#"{"status": [{"info": "Some info", "what": "test_what", "status": 50}], "complete": false}"#);
 
-        // Create a RUNNING status record (same status) in mock state
-        let original_id = {
-            let mut s = state.lock().unwrap();
-            let status = jobstatus::Model {
-                id: s.next_status_id,
-                job_id: job.id,
-                what: "test_what".to_string(),
-                state: RUNNING as i32,
-            };
-            s.next_status_id += 1;
-            let original_id = status.id;
-            s.statuses.insert(original_id, status.clone());
-            original_id
-        };
-
-        // Use the same state from setup_check_status_test
-        let state_for_closure = Arc::clone(&state);
-        let mut mock_ws = MockWebsocketClient::new();
-        mock_ws.expect_is_connection_closed().returning(|| false);
-        mock_ws.expect_is_server_ready().returning(|| true);
-        mock_ws
-            .expect_send_db_request()
-            .times(..)
-            .returning(move |msg| {
-                let mut resp =
-                    Message::new(crate::messaging::DB_RESPONSE, Priority::Medium, "database");
-                if msg.id == DB_JOBSTATUS_GET_BY_JOB_ID {
-                    let mut m = Message::from_data(msg.get_data().clone());
-                    let job_id = m.pop_ulong() as i64;
-                    let statuses = {
-                        let s = state_for_closure.lock().unwrap();
-                        s.statuses
-                            .iter()
-                            .filter(|(_, st)| st.job_id == job_id)
-                            .map(|(_, st)| st.clone())
-                            .collect::<Vec<_>>()
-                    };
-                    resp.push_bool(true);
-                    resp.push_uint(statuses.len() as u32);
-                    for status in statuses {
-                        resp.push_ulong(status.id as u64);
-                        resp.push_ulong(status.job_id as u64);
-                        resp.push_string(&status.what);
-                        resp.push_int(status.state);
-                    }
-                } else {
-                    resp.push_bool(true);
-                    resp.push_ulong(0);
-                }
-                Box::pin(async move { Ok(resp) })
-            });
-        // Should still send notification because force_notification=true
+        let original_id = 1i64;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let tx_clone = tx.clone();
+
+        let (mut mock_ws, state) = setup_mock_ws();
+        {
+            let mut s = state.lock().unwrap();
+            s.jobs.insert(job.id, job.clone());
+            s.statuses.insert(
+                original_id,
+                jobstatus::Model {
+                    id: original_id,
+                    job_id: job.id,
+                    what: "test_what".to_string(),
+                    state: RUNNING as i32,
+                },
+            );
+            s.next_status_id = 2;
+        }
         mock_ws
             .expect_queue_message()
-            .times(..)
+            .times(1)
             .returning(move |_, data, _| {
                 let _ = tx_clone.send(data);
             });
