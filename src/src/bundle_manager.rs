@@ -592,11 +592,14 @@ mod load_bundle_tests {
         let first = BundleManager::singleton()
             .load_bundle(bundle_hash)
             .expect("first load_bundle should succeed");
+
+        // Remove the bundle from disk so a reload would fail to import bundle.py.
+        std::fs::remove_dir_all(fixture.get_bundle_path().join(bundle_hash))
+            .expect("bundle directory should exist");
+
         let second = BundleManager::singleton()
             .load_bundle(bundle_hash)
-            .expect("second load_bundle should succeed");
-
-        // Both should reference the same inner Arc (cache hit, not re-loaded)
+            .expect("second load_bundle should succeed from cache");
         assert_eq!(first.bundle_hash(), second.bundle_hash());
     }
 
