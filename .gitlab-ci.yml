@@ -42,7 +42,7 @@ variables:
     - *install-zig
     - |
       if ! command -v cargo-zigbuild &> /dev/null; then
-        cargo install cargo-zigbuild
+        cargo install cargo-zigbuild --locked
       fi
 
 rustfmt:
@@ -123,7 +123,7 @@ release:
       export PATH="$CI_PROJECT_DIR/zig-x86_64-linux-${ZIG_VERSION}:$PATH"
     - |
       if ! command -v cargo-zigbuild &> /dev/null; then
-        cargo install cargo-zigbuild
+        cargo install cargo-zigbuild --locked
       fi
   script:
     - cd src
