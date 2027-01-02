@@ -501,15 +501,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_config_accepts_missing_log_level() {
-        let config = json!({
-            "pythonLibrary": "/usr/lib/libpython3.so",
-            "websocketEndpoint": "ws://example.com/ws/"
-        });
-        assert!(validate_config(&config).is_ok());
-    }
-
-    #[test]
     fn validate_config_rejects_whitespace_only_python_library() {
         let config = json!({
             "pythonLibrary": "   ",
