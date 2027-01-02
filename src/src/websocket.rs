@@ -2623,61 +2623,77 @@ mod tests {
         let _client_arc = Arc::new(client);
     }
 
-    #[test]
-    fn test_scheduler_starvation_cap_prevents_livelock() {
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn test_scheduler_starvation_cap_prevents_livelock() {
         let client = TungsteniteWebsocketClient::new();
 
         // Fill priority 0 (highest) with 20 items
         for i in 0..20 {
-            client.queue_message(format!("s{i}"), vec![i as u8], Priority::Highest);
+            let msg = Message::new(DB_JOB_GET_RUNNING_JOBS, Priority::Highest, &format!("s{i}"));
+            client.queue_message(format!("s{i}"), msg.get_data().clone(), Priority::Highest);
         }
 
         // Add 1 item at priority 10 (medium)
-        client.queue_message("med".to_string(), vec![99], Priority::Medium);
+        let medium = Message::new(DB_JOB_GET_RUNNING_JOBS, Priority::Medium, "med");
+        client.queue_message(
+            "med".to_string(),
+            medium.get_data().clone(),
+            Priority::Medium,
+        );
 
-        // Priority 0 should have 20 items
-        {
-            let map = client.queue[0].lock();
-            let count: usize = map.values().map(VecDeque::len).sum();
-            assert_eq!(count, 20, "priority 0 should have 20 items");
-        }
+        let mut server = WebsocketServerFixture::new().await;
 
-        // Priority 10 should have 1 item
-        {
-            let map = client.queue[10].lock();
-            let count: usize = map.values().map(VecDeque::len).sum();
-            assert_eq!(count, 1, "priority 10 should have 1 item");
-        }
+        let connection = tokio::spawn(
+            client
+                .clone()
+                .run_connection(server.get_url(), "test-token".to_string()),
+        );
 
-        // Simulate the scheduler with starvation cap: consume 16 items from p0
-        for _ in 0..16 {
-            let item = {
-                let mut map = client.queue[0].lock();
-                let mut found = None;
-                for q in map.values_mut() {
-                    if let Some(item) = q.pop_front() {
-                        found = Some(item);
-                        break;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.is_server_ready() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut highest_total = 0usize;
+        let mut highest_before_medium = 0usize;
+        let mut medium_count = 0usize;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while highest_total < 20 || medium_count < 1 {
+                let message = server
+                    .msg_rx
+                    .recv()
+                    .await
+                    .expect("server channel closed before all messages arrived");
+                if message.source == "med" {
+                    if medium_count == 0 {
+                        highest_before_medium = highest_total;
                     }
+                    medium_count += 1;
+                } else {
+                    highest_total += 1;
                 }
-                found
-            };
-            assert!(item.is_some(), "should have item at priority 0");
-        }
+            }
+        })
+        .await
+        .expect("timed out waiting for scheduler to drain queued messages");
 
-        // After 16 items, p10 item should still be present (not starved)
-        {
-            let map = client.queue[10].lock();
-            let count: usize = map.values().map(VecDeque::len).sum();
-            assert_eq!(count, 1, "priority 10 should not be starved");
-        }
+        assert_eq!(medium_count, 1, "medium item must be delivered");
+        assert_eq!(
+            highest_total, 20,
+            "all highest-priority items must be delivered"
+        );
+        assert_eq!(
+            highest_before_medium, MAX_CONSECUTIVE_PRIORITY_ITEMS as usize,
+            "scheduler must yield to lower priority after {MAX_CONSECUTIVE_PRIORITY_ITEMS} consecutive highest-priority items"
+        );
 
-        // Priority 0 should have 4 remaining items
-        {
-            let map = client.queue[0].lock();
-            let count: usize = map.values().map(VecDeque::len).sum();
-            assert_eq!(count, 4, "priority 0 should have 4 remaining");
-        }
+        server.stop().await;
+        connection.await.unwrap().unwrap();
     }
 
     #[test]
