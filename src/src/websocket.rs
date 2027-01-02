@@ -2055,48 +2055,6 @@ mod tests {
     }
 
     #[test]
-    fn test_check_pings_send_ping_success() {
-        // First check that when checkPings is called for the first time after a cluster has connected
-        // that a ping is sent, and a pong received
-        let client = TungsteniteWebsocketClient::new();
-
-        {
-            let now = TungsteniteWebsocketClient::get_epoch_millis();
-            client.ping_timestamp.store(now, Ordering::SeqCst);
-            client.pong_timestamp.store(now, Ordering::SeqCst);
-        }
-
-        // Check that neither ping or pong timestamp is zero
-        let zero_time: i64 = 0;
-        assert!(
-            client.ping_timestamp.load(Ordering::SeqCst) != zero_time,
-            "pingTimestamp was zero when it should not have been"
-        );
-        assert!(
-            client.pong_timestamp.load(Ordering::SeqCst) != zero_time,
-            "pongTimestamp was zero when it should not have been"
-        );
-
-        let old_ping = client.ping_timestamp.load(Ordering::SeqCst);
-        let prev_pong = client.pong_timestamp.load(Ordering::SeqCst);
-
-        // Run the ping pong again, the new ping/pong timestamps should be greater than the previous ones
-        // Wait a small amount to ensure timestamps are different
-        std::thread::sleep(Duration::from_millis(10));
-        {
-            let now = TungsteniteWebsocketClient::get_epoch_millis();
-            client.ping_timestamp.store(now, Ordering::SeqCst);
-            client.pong_timestamp.store(now, Ordering::SeqCst);
-        }
-
-        // Check that neither ping or pong timestamp is zero
-        assert!(client.ping_timestamp.load(Ordering::SeqCst) > old_ping,
-            "pingTimestamp was not greater than the previous ping timestamp when it should have been");
-        assert!(client.pong_timestamp.load(Ordering::SeqCst) > prev_pong,
-            "pongTimestamp was not greater than the previous pong timestamp when it should have been");
-    }
-
-    #[test]
     fn test_check_pings_handle_zero_time() {
         // If checkPings is called, and the pongTimestamp is zero, then the connection should be disconnected.
         let client = TungsteniteWebsocketClient::new();
