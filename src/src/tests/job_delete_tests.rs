@@ -529,7 +529,7 @@ fn test_delete_job_job_running() {
     #[tokio::main(flavor = "current_thread")]
     async fn inner() {
         let db_name = Uuid::new_v4().to_string();
-        let (_fixture, _bundle_hash, state, working_dir) = setup_delete_test(&db_name);
+        let (_fixture, _bundle_hash, state, _working_dir) = setup_delete_test(&db_name);
 
         // Set job as running in the mock state
         {
@@ -558,10 +558,6 @@ fn test_delete_job_job_running() {
         // Job should not be deleted
         let job_refreshed = state.lock().unwrap().jobs.get(&1).cloned().unwrap();
         assert!(!job_refreshed.deleted);
-
-        // Archive should not have been generated
-        let archive_path = working_dir.path().join("archive.tar.gz");
-        assert!(!archive_path.exists());
     }
     inner();
 }
@@ -571,7 +567,7 @@ fn test_delete_job_job_submitting() {
     #[tokio::main(flavor = "current_thread")]
     async fn inner() {
         let db_name = Uuid::new_v4().to_string();
-        let (_fixture, _bundle_hash, state, working_dir) = setup_delete_test(&db_name);
+        let (_fixture, _bundle_hash, state, _working_dir) = setup_delete_test(&db_name);
 
         // Set job as submitting in the mock state
         {
@@ -600,10 +596,6 @@ fn test_delete_job_job_submitting() {
         // Job should not be deleted
         let job_refreshed = state.lock().unwrap().jobs.get(&1).cloned().unwrap();
         assert!(!job_refreshed.deleted);
-
-        // Archive should not have been generated
-        let archive_path = working_dir.path().join("archive.tar.gz");
-        assert!(!archive_path.exists());
     }
     inner();
 }
@@ -613,7 +605,7 @@ fn test_delete_job_failure() {
     #[tokio::main(flavor = "current_thread")]
     async fn inner() {
         let db_name = Uuid::new_v4().to_string();
-        let (fixture, bundle_hash, state, working_dir) = setup_delete_test(&db_name);
+        let (fixture, bundle_hash, state, _working_dir) = setup_delete_test(&db_name);
 
         // Write a delete script that returns False (failure)
         fixture.write_job_delete(&bundle_hash, "False");
@@ -638,10 +630,6 @@ fn test_delete_job_failure() {
         let job_refreshed = state.lock().unwrap().jobs.get(&1).cloned().unwrap();
         assert!(!job_refreshed.deleted);
         assert!(!job_refreshed.deleting);
-
-        // Archive should not have been generated
-        let archive_path = working_dir.path().join("archive.tar.gz");
-        assert!(!archive_path.exists());
     }
     inner();
 }
@@ -702,7 +690,7 @@ fn test_delete_job_job_deleting() {
     #[tokio::main(flavor = "current_thread")]
     async fn inner() {
         let db_name = Uuid::new_v4().to_string();
-        let (_fixture, _bundle_hash, state, working_dir) = setup_delete_test(&db_name);
+        let (_fixture, _bundle_hash, state, _working_dir) = setup_delete_test(&db_name);
 
         // Set job as already deleting in the mock state
         {
@@ -731,10 +719,6 @@ fn test_delete_job_job_deleting() {
         // Job should not be deleted
         let job_refreshed = state.lock().unwrap().jobs.get(&1).cloned().unwrap();
         assert!(!job_refreshed.deleted);
-
-        // Archive should not have been generated
-        let archive_path = working_dir.path().join("archive.tar.gz");
-        assert!(!archive_path.exists());
     }
     inner();
 }
@@ -746,8 +730,18 @@ fn test_delete_job_first_save_fails() {
         let db_name = Uuid::new_v4().to_string();
         let (fixture, bundle_hash, state, working_dir) = setup_delete_test(&db_name);
 
-        // Write a delete script; it must NOT be invoked because the first save fails
-        fixture.write_job_delete(&bundle_hash, "True");
+        // Write a delete script that leaves a marker; it must NOT be invoked
+        // because the first save fails
+        let marker_path = working_dir.path().join("delete_invoked");
+        let script = format!(
+            r"
+def delete(details, job_data):
+    open({:?}, 'w').write('invoked')
+    return True
+",
+            marker_path.to_string_lossy()
+        );
+        fixture.write_raw_script(&bundle_hash, &script);
 
         // Make the first DB_JOB_SAVE (persisting deleting = true) return saved_id = 0 (error)
         state.lock().unwrap().fail_save = true;
@@ -768,9 +762,8 @@ fn test_delete_job_first_save_fails() {
         // Wait a moment
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        // Delete bundle should not have been invoked (no archive generated)
-        let archive_path = working_dir.path().join("archive.tar.gz");
-        assert!(!archive_path.exists());
+        // Delete bundle should not have been invoked
+        assert!(!marker_path.exists());
 
         // Job should not be marked deleted
         let job_refreshed = state.lock().unwrap().jobs.get(&1).cloned().unwrap();
